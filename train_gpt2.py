@@ -2,6 +2,7 @@ import os
 import math
 import time
 import inspect
+from contextlib import nullcontext
 from dataclasses import dataclass
 import torch
 import torch.nn as nn
@@ -221,10 +222,15 @@ class DataLoaderLite:
 
         # get the shard filenames
         data_root = "edu_fineweb10B"
-        shards = os.listdir(data_root)
-        shards = [s for s in shards if split in s]
-        shards = sorted(shards)
-        shards = [os.path.join(data_root, s) for s in shards]
+        all_shards = sorted(os.listdir(data_root)) if os.path.isdir(data_root) else []
+        shards = [s for s in all_shards if split in s]
+        shards = [os.path.join(data_root, s) for s in sorted(shards)]
+        if len(shards) == 0:
+            # fallback for tiny local experiments where only one split may exist
+            fallback = [s for s in all_shards if s.endswith(".npy")]
+            shards = [os.path.join(data_root, s) for s in fallback]
+            if master_process and len(shards) > 0:
+                print(f"warning: no '{split}' shards found, falling back to all shards ({len(shards)})")
         self.shards = shards
         assert len(shards) > 0, f"no shards found for split {split}"
         if master_process:
@@ -321,14 +327,21 @@ if torch.cuda.is_available():
 
 enc = tiktoken.get_encoding("gpt2")
 
-total_batch_size = 524288 # 2**19, ~0.5M, in number of tokens
-B = 64 # micro batch size
-T = 1024 # sequence length
+cpu_mode = (device_type == "cpu")
+default_total_batch_size = 8192 if cpu_mode else 524288
+default_B = 4 if cpu_mode else 64
+default_T = 128 if cpu_mode else 1024
+
+total_batch_size = int(os.environ.get("TOTAL_BATCH_SIZE", default_total_batch_size))
+B = int(os.environ.get("BATCH_SIZE", default_B))
+T = int(os.environ.get("SEQ_LEN", default_T))
 assert total_batch_size % (B * T * ddp_world_size) == 0, "make sure total_batch_size is divisible by B * T * ddp_world_size"
 grad_accum_steps = total_batch_size // (B * T * ddp_world_size)
 if master_process:
     print(f"total desired batch size: {total_batch_size}")
     print(f"=> calculated gradient accumulation steps: {grad_accum_steps}")
+    if cpu_mode:
+        print("cpu-safe defaults enabled (override via env vars if needed)")
 
 train_loader = DataLoaderLite(B=B, T=T, process_rank=ddp_rank, num_processes=ddp_world_size, split="train")
 val_loader = DataLoaderLite(B=B, T=T, process_rank=ddp_rank, num_processes=ddp_world_size, split="val")
@@ -336,7 +349,13 @@ val_loader = DataLoaderLite(B=B, T=T, process_rank=ddp_rank, num_processes=ddp_w
 torch.set_float32_matmul_precision('high')
 
 # create model
-model = GPT(GPTConfig(vocab_size=50304))
+model = GPT(GPTConfig(
+    block_size=T,
+    vocab_size=50304,
+    n_layer=int(os.environ.get("N_LAYER", 4 if cpu_mode else 12)),
+    n_head=int(os.environ.get("N_HEAD", 4 if cpu_mode else 12)),
+    n_embd=int(os.environ.get("N_EMBD", 128 if cpu_mode else 768)),
+))
 # model = GPT.from_pretrained("gpt2") # or init from OpenAI GPT-2
 model.to(device)
 use_compile = False # torch.compile interferes with HellaSwag eval and Generation. TODO fix
@@ -346,10 +365,19 @@ if ddp:
     model = DDP(model, device_ids=[ddp_local_rank])
 raw_model = model.module if ddp else model # always contains the "raw" unwrapped model
 
+run_hellaswag = os.environ.get("RUN_HELLASWAG", "0" if cpu_mode else "1") == "1"
+run_generation = os.environ.get("RUN_GENERATION", "0" if cpu_mode else "1") == "1"
+val_loss_steps = int(os.environ.get("VAL_LOSS_STEPS", 2 if cpu_mode else 20))
+
+def autocast_ctx():
+    if device_type == "cuda":
+        return torch.autocast(device_type=device_type, dtype=torch.bfloat16)
+    return nullcontext()
+
 max_lr = 6e-4
 min_lr = max_lr * 0.1
-warmup_steps = 715
-max_steps = 19073 # 19,073 steps is ~1 epoch, if data is 10B tokens and batch size 0.5M tokens
+max_steps = int(os.environ.get("MAX_STEPS", 200 if cpu_mode else 19073))
+warmup_steps = int(os.environ.get("WARMUP_STEPS", min(715, max(10, max_steps // 10))))
 def get_lr(it):
     # 1) linear warmup for warmup_iters steps
     if it < warmup_steps:
@@ -383,11 +411,10 @@ for step in range(max_steps):
         val_loader.reset()
         with torch.no_grad():
             val_loss_accum = 0.0
-            val_loss_steps = 20
             for _ in range(val_loss_steps):
                 x, y = val_loader.next_batch()
                 x, y = x.to(device), y.to(device)
-                with torch.autocast(device_type=device_type, dtype=torch.bfloat16):
+                with autocast_ctx():
                     logits, loss = model(x, y)
                 loss = loss / val_loss_steps
                 val_loss_accum += loss.detach()
@@ -411,7 +438,7 @@ for step in range(max_steps):
                 torch.save(checkpoint, checkpoint_path)
 
     # once in a while evaluate hellaswag
-    if (step % 250 == 0 or last_step) and (not use_compile):
+    if run_hellaswag and (step % 250 == 0 or last_step) and (not use_compile):
         num_correct_norm = 0
         num_total = 0
         for i, example in enumerate(iterate_examples("val")):
@@ -424,7 +451,7 @@ for step in range(max_steps):
             mask = mask.to(device)
             # get the logits
             with torch.no_grad():
-                with torch.autocast(device_type=device_type, dtype=torch.bfloat16):
+                with autocast_ctx():
                     logits, loss = model(tokens)
                 pred_norm = get_most_likely_row(tokens, mask, logits)
             num_total += 1
@@ -444,7 +471,7 @@ for step in range(max_steps):
                 f.write(f"{step} hella {acc_norm:.4f}\n")
 
     # once in a while generate from the model (except step 0, which is noise)
-    if ((step > 0 and step % 250 == 0) or last_step) and (not use_compile):
+    if run_generation and ((step > 0 and step % 250 == 0) or last_step) and (not use_compile):
         model.eval()
         num_return_sequences = 4
         max_length = 32
@@ -457,7 +484,7 @@ for step in range(max_steps):
         while xgen.size(1) < max_length:
             # forward the model to get the logits
             with torch.no_grad():
-                with torch.autocast(device_type=device_type, dtype=torch.bfloat16):
+                with autocast_ctx():
                     logits, loss = model(xgen) # (B, T, vocab_size)
                 # take the logits at the last position
                 logits = logits[:, -1, :] # (B, vocab_size)
@@ -489,7 +516,7 @@ for step in range(max_steps):
         # added after video, this field is also used by the forward pass.
         if ddp:
             model.require_backward_grad_sync = (micro_step == grad_accum_steps - 1)
-        with torch.autocast(device_type=device_type, dtype=torch.bfloat16):
+        with autocast_ctx():
             logits, loss = model(x, y)
         # we have to scale the loss to account for gradient accumulation,
         # because the gradients just add on each successive backward().
